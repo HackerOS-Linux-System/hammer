@@ -1,0 +1,21 @@
+[metadata]
+-> name    => hammer
+-> version => 0.7.0
+-> authors => HackerOS Team
+-> license => see upstream
+-> tags    => "hackeros"
+-> bins.hammer => "bin/hammer"
+
+[description]
+-> summary => Hammer — atomowy menedżer pakietów
+
+[specs]
+-> arch => x86_64
+
+[sandbox]
+-> disabled => true
+
+[recipe]
+-> manifest => "hammer"
+-> upstream.n1 => "hammer hammer bin/hammer"
+-> asset.n1 => "https://github.com/HackerOS-Linux-System/hammer/releases/download/v0.7.0/hammer c15c08b6722ea1d49fc66af6efb1ec60e5ce5179f03587f0cfbebf3d3c7fa5b0 bin/hammer"
