@@ -159,6 +159,26 @@ pub fn replacers_of(m: ProvidesMap, name: string) -> [string] is
     return m.rep_lists[i].items
 end
 
+;; Debian policy 7.5: a versioned dependency is satisfied by the real package's
+;; own version, or by a *versioned* Provides -- never by the provider's version.
+pub fn capability_satisfies(m: ProvidesMap, cap: string, pkg_name: string, pkg_ver: string, op: string, ver: string) -> bool is
+    let base: string = strip_arch_suffix(cap)
+    if pkg_name == base is return version::satisfies(pkg_ver, op, ver) end
+    let i: int = lookup(m, base)
+    if i < 0 is return false end
+    let l: ProviderList = m.lists[i]
+    let mut k: int = 0
+    while k < l.items.len() is
+        let p: Provider = l.items[k]
+        if p.name == pkg_name && p.version != nil is
+            let pv: string = p.version
+            if version::satisfies(pv, op, ver) is return true end
+        end
+        k += 1
+    end
+    return false
+end
+
 ;; Najlepszy dostawca spelniajacy ograniczenie wersji; nil gdy brak.
 pub fn resolve_versioned(m: ProvidesMap, name: string, op: string, ver: string) -> string? is
     let i: int = lookup(m, strip_arch_suffix(name))
@@ -167,8 +187,10 @@ pub fn resolve_versioned(m: ProvidesMap, name: string, op: string, ver: string) 
     let mut k: int = 0
     while k < l.items.len() is
         let p: Provider = l.items[k]
-        ;; dostawca bez wersji spelnia kazde ograniczenie
-        if p.version == nil is return p.name end
+        if p.version == nil is
+            k += 1
+            continue
+        end
         let pv: string = p.version
         if version::satisfies(pv, op, ver) is return p.name end
         k += 1
