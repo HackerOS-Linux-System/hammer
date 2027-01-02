@@ -1,6 +1,6 @@
 [package]
 -> name        => hammer
--> version     => 0.5.0
+-> version     => 0.8.0
 -> description => Menedzer pakietow HackerOS (port z Rust na H#). Rdzen logiki w bibliotece `libhammer`; ten pakiet to CLI + hammerd + warstwa OCI/ostree + system.
 -> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
 -> license     => Apache-2.0
@@ -14,8 +14,10 @@
 
 [features]
 -> default => []
--> normal-mode => []
--> oci-mode => []
+-> normal => []
+-> oci => []
+-> normal-mode => [normal]
+-> oci-mode => [oci]
 
 [default-build]
 -> profile => release
@@ -32,11 +34,11 @@
 --> run => bit check
 --> description => Sprawdz skladnie/typy wszystkich modulow
 -> build-normal
---> run => bit build --features normal-mode
---> description => Build w trybie normal-mode (bez atomowosci) — patrz internal/build_mode.h#
+--> run => bit build --release --features normal
+--> description => Previous hammer for mutable systems
 -> build-oci
---> run => bit build --features oci-mode
---> description => Build z wlaczonym `hammer oci`
+--> run => bit build --release --features oci
+--> description => Previous hammer with OSTree/OCI ('hammer oci')
 
 [hooks]
 -> pre-build => echo "building hammer (static)"
