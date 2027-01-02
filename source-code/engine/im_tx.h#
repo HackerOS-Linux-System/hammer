@@ -1,0 +1,130 @@
+use "std -> fs"      from "fs"
+use "std -> env"     from "env"
+use "std -> strings" from "str"
+
+mod im_base
+mod im_scripts
+mod repo
+mod ui
+
+;; Feed hammer's sources-list.hk (if present) to apt inside the transaction.
+pub fn prepare_sources() -> string is
+    return write_sources(im_base::cache_dir() + "/aptconf")
+end
+
+pub fn write_sources(dir: string) -> string is
+    im_base::sh("rm -rf -- " + im_base::q(dir))
+    let hk: string = env::get_or("HAMMER_SOURCES", repo::sources_hk())
+    if !fs::exists(hk) is return "" end
+    let lr: repo::RepoLoad = repo::load_hk(hk)
+    if lr.err != "" is return lr.err end
+    let mut body: string = ""
+    for e in lr.list.entries is
+        if !e.enabled is continue end
+        let mut kind: string = "deb"
+        match e.kind is
+            repo::EntryKind::DebSrc => is kind = "deb-src" end
+            _ => is kind = "deb" end
+        end
+        let mut opts: [string] = []
+        if e.arches.len() > 0 is opts.push("arch=" + str::join(e.arches, ",")) end
+        if e.signed_by != nil is
+            let k: string = e.signed_by
+            opts.push("signed-by=" + k)
+        end
+        let o: string = if opts.len() > 0 then "[" + str::join(opts, " ") + "] " else ""
+        body = body + kind + " " + o + e.uri + " " + e.suite + " " + str::join(e.components, " ") + "\n"
+    end
+    if body == "" is return "no enabled repository in " + hk end
+    fs::mkdir(dir)
+    if !fs::write(dir + "/sources.list", body) is return "cannot write " + dir + "/sources.list" end
+    return ""
+end
+
+;; Returns the exit status of the transaction script (10 = nothing changed).
+pub fn run_tx(parent_root: string, work: string, mode: string, new_root: string, force: bool,
+              allow_removals: bool, apt_args: [string]) -> int is
+    let tx: string = im_base::script("tx", im_scripts::script_tx())
+    let apt: string = im_base::script("apt", im_scripts::script_apt())
+    let missing: string = im_base::wren_missing()
+    if missing != "" is
+        ui::eprint_line("hammer: " + missing)
+        return 127
+    end
+    im_base::sh("mkdir -p -- " + im_base::q(work))
+    let mut args: string = ""
+    for a in apt_args is
+        args = args + " " + im_base::q(a)
+    end
+    let allow: string = if allow_removals then "1" else "0"
+    let envs: string = "PARENT=" + im_base::q(parent_root) + " WORK=" + im_base::q(work) +
+        " CACHE=" + im_base::q(im_base::cache_dir()) + " MODE=" + mode + " NEW=" + im_base::q(new_root) +
+        " FORCE_COMMIT=" + (if force then "1" else "")
+    let env2: string = envs + " WREN=" + im_base::q(im_base::wren_bin()) + " APT_WREN=" + im_base::q(apt) +
+        " STD=" + im_base::q(im_base::std_dir())
+    return im_base::sh("env " + env2 + " unshare -m --propagation private " + im_base::q(im_base::wren_bin()) +
+        " " + im_base::q(tx) + " " + allow + args)
+end
+
+pub fn discard(path: string) is
+    im_base::sh("rm -rf --one-file-system -- " + im_base::q(path))
+end
+
+;; Any kept deployment must boot with any installed kernel (rollback with the
+;; newest kernel in GRUB), so module trees are shared across deployments.
+pub fn share_modules(new_root: string) is
+    let keep: [string] = [im_base::state_get("current"), im_base::state_get("previous"), im_base::state_get("pending")]
+    for k in keep is
+        if k == "" is continue end
+        let other: string = im_base::dep_root(k)
+        im_base::sh("for d in " + im_base::q(new_root) + "/usr/lib/modules/*; do [ -d \"$d\" ] || continue; " +
+            "t=" + im_base::q(other) + "/usr/lib/modules/$(basename \"$d\"); [ -e \"$t\" ] || {{ mkdir -p \"$(dirname \"$t\")\"; cp -al -- \"$d\" \"$t\"; }}; done; " +
+            "for d in " + im_base::q(other) + "/usr/lib/modules/*; do [ -d \"$d\" ] || continue; " +
+            "t=" + im_base::q(new_root) + "/usr/lib/modules/$(basename \"$d\"); [ -e \"$t\" ] || cp -al -- \"$d\" \"$t\"; done; true")
+    end
+end
+
+;; Copy kernel + initrd of a deployment to the real /boot and refresh GRUB.
+fn publish_boot(new_root: string) is
+    if im_base::sysroot() != "" is return end
+    im_base::sh("for f in " + im_base::q(new_root) + "/boot/vmlinuz-* " + im_base::q(new_root) +
+        "/boot/initrd.img-* " + im_base::q(new_root) + "/boot/config-* " + im_base::q(new_root) +
+        "/boot/System.map-*; do [ -f \"$f\" ] && cp -u -- \"$f\" /boot/; done; " +
+        "command -v update-grub >/dev/null && update-grub >/dev/null 2>&1; true")
+end
+
+;; Run apt on top of `parent_root` and stage the result. `info` describes the
+;; new deployment. `force` commits even if the package set did not change.
+pub fn commit_system(parent_root: string, info: im_base::Info, force: bool,
+                     allow_removals: bool, apt_args: [string]) -> string is
+    let pe: string = prepare_sources()
+    if pe != "" is return pe end
+    let id: string = im_base::next_id()
+    let dir: string = im_base::dep_dir(id)
+    let work: string = im_base::tmp_dir() + "/tx-" + id
+    discard(work)
+    discard(dir)
+    let rc: int = run_tx(parent_root, work, "system", dir + "/rootfs", force, allow_removals, apt_args)
+    discard(work)
+    if rc != 0 is
+        discard(dir)
+        if im_base::sh("test -e " + im_base::q(parent_root)) == 0 && (rc == 10 || rc == 2560) is
+            write("  Nothing to do — the system already matches the request.")
+            return ""
+        end
+        return "transaction failed (exit " + to_string(if rc > 255 then rc / 256 else rc) + "); the system was not changed"
+    end
+    if im_base::sh("cp -a -- " + im_base::q(dir + "/rootfs/etc") + " " + im_base::q(dir + "/etc.pristine")) != 0 is
+        discard(dir)
+        return "cannot record the /etc of the new deployment"
+    end
+    let e: string = im_base::info_save(id, info)
+    if e != "" is return e end
+    share_modules(dir + "/rootfs")
+    publish_boot(dir + "/rootfs")
+    im_base::sh("sync")
+    let se: string = im_base::stage(id)
+    if se != "" is return se end
+    write("  Staged deployment " + id + " — reboot to activate.")
+    return ""
+end
