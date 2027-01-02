@@ -1,0 +1,209 @@
+use "std -> fs"      from "fs"
+use "std -> env"     from "env"
+use "std -> strings" from "str"
+
+mod im_base
+mod im_scripts
+mod im_tx
+
+pub fn app_dir(name: string, rev: string) -> string is return im_base::root() + "/apps/" + name + "/" + rev end
+
+pub fn ref_name(r: string) -> string is
+    let p: [string] = str::split(r, ":")
+    return p[0]
+end
+
+pub fn ref_rev(r: string) -> string is
+    let p: [string] = str::split(r, ":")
+    return if p.len() > 1 then p[1] else "0"
+end
+
+pub fn meta_get(dir: string, key: string) -> [string] is
+    let prefix: string = key + "="
+    for l in str::split(im_base::read_trim(dir + "/meta"), "\n") is
+        if l.starts_with(prefix) is return im_base::words(str::slice(l, prefix.len(), l.len())) end
+    end
+    let none: [string] = []
+    return none
+end
+
+fn next_rev(name: string) -> string is
+    return im_base::out("n=0; while [ -e " + im_base::q(im_base::root() + "/apps/" + name) + "/$n ]; do n=$((n+1)); done; echo $n")
+end
+
+;; Files a package ships, read from the capsule's own dpkg database.
+fn pkg_files(upper: string, pkg: string) -> [string] is
+    let text: string = im_base::out("cat " + im_base::q(upper + "/var/lib/dpkg/info/" + pkg + ".list") + " " +
+        im_base::q(upper + "/var/lib/dpkg/info/" + pkg) + ":*.list 2>/dev/null")
+    return str::split(text, "\n")
+end
+
+;; Why a freshly built capsule must instead become part of the system ("" = it need not).
+pub fn needs_system(upper: string, pkgs: [string]) -> string is
+    let hit: string = im_base::out("cd " + im_base::q(upper) + " 2>/dev/null && find usr/share/xsessions usr/share/wayland-sessions " +
+        "usr/lib/modules boot -type f 2>/dev/null | head -n1")
+    if hit != "" is return "it provides a desktop session, kernel or boot files (" + hit + ")" end
+    for p in pkgs is
+        for f in pkg_files(upper, p) is
+            if (f.starts_with("/usr/lib/systemd/system/") || f.starts_with("/lib/systemd/system/")) && string_ends_with(f, ".service") is
+                return p + " ships a system service (" + f + ")"
+            end
+        end
+    end
+    return ""
+end
+
+pub struct Built is
+    pub rev:    string
+    pub system: string   ;; non-empty: must be installed into the system instead
+    pub err:    string
+end
+
+;; Build capsule `name` holding `pkgs` on top of `base_root`.
+pub fn build(name: string, pkgs: [string], base_root: string, base_id: string,
+             recommends: bool, allow_system: bool) -> Built is
+    let pe: string = im_tx::prepare_sources()
+    if pe != "" is return Built { rev: "", system: "", err: pe } end
+    let rev: string = next_rev(name)
+    let dir: string = app_dir(name, rev)
+    let mut args: [string] = ["install"]
+    if !recommends is args.push("--no-install-recommends") end
+    for p in pkgs is args.push(p) end
+    ;; a capsule may replace base packages inside its own layer: that is the point
+    let rc: int = im_tx::run_tx(base_root, dir, "capsule", "", false, true, args)
+    im_base::sh("rm -rf -- " + im_base::q(dir + "/merged") + " " + im_base::q(dir + "/ovl"))
+    let upper: string = dir + "/upper"
+    if rc != 0 is
+        im_tx::discard(dir)
+        return Built { rev: "", system: "", err: "could not build capsule '" + name + "'; nothing was changed" }
+    end
+    if !fs::exists(upper + "/var/lib/dpkg/status") is
+        im_tx::discard(dir)
+        return Built { rev: "", system: "", err: str::join(pkgs, " ") + " is already part of the base system" }
+    end
+    if allow_system is
+        let why: string = needs_system(upper, pkgs)
+        if why != "" is
+            im_tx::discard(dir)
+            return Built { rev: "", system: why, err: "" }
+        end
+    end
+    let mut bins: [string] = []
+    let mut desktops: [string] = []
+    for p in pkgs is
+        for f in pkg_files(upper, p) is
+            if f.starts_with("/usr/bin/") || f.starts_with("/usr/games/") || f.starts_with("/bin/") is
+                bins.push(f)
+            elsif f.starts_with("/usr/share/applications/") && string_ends_with(f, ".desktop") is
+                desktops.push(f)
+            end
+        end
+    end
+    let meta: string = "packages=" + str::join(pkgs, " ") + "\nbase=" + base_id +
+        "\nbins=" + str::join(bins, " ") + "\ndesktops=" + str::join(desktops, " ") +
+        "\nrecommends=" + (if recommends then "1" else "0") + "\n"
+    let we: string = im_base::write_atomic(dir + "/meta", meta)
+    if we != "" is return Built { rev: "", system: "", err: we } end
+    return Built { rev: rev, system: "", err: "" }
+end
+
+fn find_ref(apps: [string], name: string) -> string is
+    for a in apps is
+        if ref_name(a) == name is return a end
+    end
+    return ""
+end
+
+;; Per-application permissions, set by the administrator.
+fn perm_file(name: string) -> string is return im_base::root() + "/apps/" + name + "/permissions" end
+
+pub fn perm_get(name: string, key: string, fallback: string) -> string is
+    let prefix: string = key + "="
+    for l in str::split(im_base::read_trim(perm_file(name)), "\n") is
+        if l.starts_with(prefix) is return str::slice(l, prefix.len(), l.len()) end
+    end
+    return fallback
+end
+
+pub fn perm_save(name: string, sandbox: string, network: string) -> string is
+    return im_base::write_atomic(perm_file(name), "sandbox=" + sandbox + "\nnetwork=" + network + "\n")
+end
+
+;; Does the capsule have upgradable packages relative to the configured repos?
+pub fn outdated(name: string, rev: string, base_root: string) -> bool is
+    let work: string = im_base::tmp_dir() + "/check-" + name
+    im_tx::discard(work)
+    let args: [string] = ["outdated"]
+    let rc: int = im_tx::run_tx(app_dir(name, rev) + "/upper:" + base_root, work, "capsule", "", false, false, args)
+    im_tx::discard(work)
+    return rc == 20 || rc == 5120
+end
+
+;; `hammer run NAME [-- CMD ARGS…]`
+pub fn run(name: string, cmd: [string]) -> string is
+    let cur: string = im_base::active()
+    let mut r: string = find_ref(im_base::info_load(cur).apps, name)
+    if r == "" is
+        if find_ref(im_base::info_load(im_base::head()).apps, name) != "" is
+            return "'" + name + "' is staged — reboot to use it"
+        end
+        return "no application named '" + name + "' (see: hammer list)"
+    end
+    let dir: string = app_dir(name, ref_rev(r))
+    let mut argv: [string] = cmd
+    if argv.len() == 0 is
+        let bins: [string] = meta_get(dir, "bins")
+        if bins.len() == 0 is return "usage: hammer run " + name + " -- <command>" end
+        argv = [bins[0]]
+    end
+    let level: string = perm_get(name, "sandbox", "host")
+    let network: string = perm_get(name, "network", "1")
+    let privhome: string = env::get_or("HOME", "/tmp") + "/.local/share/hammer/apps/" + name
+    let mut args: string = ""
+    for a in argv is args = args + " " + im_base::q(a) end
+    let uid: string = im_base::out("id -u")
+    let userns: string = if uid == "0" then "0" else "1"
+    let missing: string = im_base::wren_missing()
+    if missing != "" is return missing end
+    let rundir: string = im_base::out("mktemp -d /tmp/hammer-run.XXXXXX")
+    let s: string = im_base::script_in(rundir, "run", im_scripts::script_run())
+    let mnt: string = "/tmp/.hammer-app-" + uid + "-" + name
+    let envs: string = "UPPER=" + im_base::q(dir + "/upper") + " BASE=" + im_base::q(im_base::dep_root(cur)) +
+        " MNT=" + im_base::q(mnt) + " RUID=" + uid + " RGID=" + im_base::out("id -g") + " USERNS=" + userns +
+        " CAPSULE=" + im_base::q(name) + " SANDBOX=" + im_base::q(level) + " NET=" + im_base::q(network) +
+        " PRIVHOME=" + im_base::q(privhome) + " WORKDIR=\"$PWD\""
+    let ns: string = if userns == "1" then "unshare --user --map-root-user --mount" else "unshare --mount --propagation private"
+    let rc: int = im_base::sh(envs + " " + ns + " " + im_base::q(im_base::wren_bin()) + " " + im_base::q(s) + args +
+        "; rc=$?; rm -rf -- " + im_base::q(rundir) + "; exit $rc")
+    if rc != 0 is exit(if rc > 255 then rc / 256 else rc) end
+    return ""
+end
+
+;; Publish launchers, desktop entries and icons of the active deployment.
+pub fn publish_exports() is
+    let ex: string = im_base::root() + "/exports"
+    let tmp: string = ex + ".new"
+    im_base::sh("rm -rf -- " + im_base::q(tmp) + " && mkdir -p " + im_base::q(tmp + "/bin") + " " +
+        im_base::q(tmp + "/share/applications"))
+    let cur: string = im_base::active()
+    for r in im_base::info_load(cur).apps is
+        let name: string = ref_name(r)
+        let dir: string = app_dir(name, ref_rev(r))
+        for b in meta_get(dir, "bins") is
+            let cmd: string = im_base::out("basename -- " + im_base::q(b))
+            let w: string = tmp + "/bin/" + cmd
+            if fs::exists(w) is continue end
+            fs::write(w, "#!/bin/sh\nexec /usr/bin/hammer run " + im_base::q(name) + " -- " + im_base::q(b) + " \"$@\"\n")
+            im_base::sh("chmod 755 " + im_base::q(w))
+        end
+        for d in meta_get(dir, "desktops") is
+            let file: string = im_base::out("basename -- " + im_base::q(d))
+            im_base::sh("sed -e '/^TryExec=/d' -e '/^DBusActivatable=/d' -e " +
+                im_base::q("s|^Exec=|Exec=/usr/bin/hammer run " + name + " -- |") + " -- " +
+                im_base::q(dir + "/upper" + d) + " > " + im_base::q(tmp + "/share/applications/" + file))
+        end
+        im_base::sh("for d in icons pixmaps; do [ -d " + im_base::q(dir + "/upper/usr/share") + "/$d ] && cp -a " +
+            im_base::q(dir + "/upper/usr/share") + "/$d " + im_base::q(tmp + "/share/") + "; done; true")
+    end
+    im_base::sh("rm -rf -- " + im_base::q(ex) + " && mv " + im_base::q(tmp) + " " + im_base::q(ex))
+end
