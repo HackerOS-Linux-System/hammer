@@ -361,7 +361,7 @@ fn entry_from_section(cfg: hkp::HkConfig, sec: string) -> SourceEntry? is
         signed_by: signed_by, enabled: enabled, name: name }
 end
 
-fn load_hk(file: string) -> RepoLoad is
+pub fn load_hk(file: string) -> RepoLoad is
     let cfg: hkp::HkConfig = hkp::parse_file(file)
     if !cfg.is_valid() is return load_failed("Parsing " + file + ": " + hkp::last_error()) end
     if !cfg.resolve() is
