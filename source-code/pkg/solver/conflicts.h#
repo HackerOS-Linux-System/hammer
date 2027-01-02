@@ -3,6 +3,7 @@ use "std -> strings" from "str"
 mod package
 mod cache
 mod db
+mod internal
 mod multi_arch
 mod ui
 mod version
@@ -178,6 +179,12 @@ end
 
 ;; ── check_reverse_breaks — co zainstalowanego zepsuje `candidate`? ───────
 
+fn opt_or_empty(v: string?) -> string is
+    if v == nil is return "" end
+    let s: string = v
+    return s
+end
+
 pub fn check_reverse_breaks(candidate: package::Package, idb: db::InstalledDb, c: cache::PackageCache) -> [ConflictInfo] is
     let mut out: [ConflictInfo] = []
     let all: [db::InstalledPackage] = idb.list_all()
@@ -188,7 +195,7 @@ pub fn check_reverse_breaks(candidate: package::Package, idb: db::InstalledDb, c
         let cached: package::Package? = cache::cache_get(c, inst.name)
         if cached != nil is
             let cp: package::Package = cached
-            if cp.conflicts != nil is
+            if cp.conflicts != nil && compat::str_index_of(opt_or_empty(cp.conflicts), candidate.name) >= 0 is
                 let conf_str: string = cp.conflicts
                 let groups: [package::DepGroup] = package::parse_dep_field(conf_str)
                 let mut gi: int = 0
