@@ -152,6 +152,10 @@ pub fn cmd_install(args: [string], flags: cli_types::GlobalFlags) -> string is
         return "Usage: hammer install <package...> [-y] [--arch=ARCH] [--no-recommends]"
     end
     let no_recomm: bool = cli_types::has_flag(args, "--no-recommends")
+    if build_mode::normal_mode() is
+        let big: string = transaction::apt_large_plan("install", names, yes, !no_recomm)
+        if big != "small" is return big end
+    end
     let ap: ArchPick = pick_arch(flags)
     if ap.err != "" is return ap.err end
 
@@ -249,6 +253,10 @@ pub fn cmd_upgrade(args: [string], flags: cli_types::GlobalFlags) -> string is
     let only_hackeros: bool = cli_types::has_flag(args, "--hackeros")
     let only_hammer: bool = cli_types::has_flag(args, "--hammer")
     let pkgs: [string] = cli_types::non_flag_args(args)
+    if build_mode::normal_mode() && !only_hackeros && !only_hammer && pkgs.len() == 0 is
+        let big: string = transaction::apt_large_plan("upgrade --with-new-pkgs", pkgs, yes, true)
+        if big != "small" is return big end
+    end
 
     let do_system: bool = only_system || (!only_hackeros && !only_hammer)
     let do_hackeros: bool = only_hackeros || (!only_system && !only_hammer)
