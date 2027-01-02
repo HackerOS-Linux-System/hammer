@@ -47,7 +47,7 @@ pub fn log_keep_days() -> int is return 90 end
 
 ;; Wersja hammera pokazywana w naglowku sesji (Rust: CARGO_PKG_VERSION,
 ;; tu: recznie utrzymywane razem z Bit.hk / Cargo.toml).
-pub fn hammer_version() -> string is return "0.5.0" end
+pub fn hammer_version() -> string is return "0.6.0" end
 
 ;; ── Poziomy ──────────────────────────────────────────────────────────────
 
