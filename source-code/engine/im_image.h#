@@ -1,0 +1,80 @@
+use "std -> fs"      from "fs"
+use "std -> strings" from "str"
+use "std -> json"    from "json"
+
+mod im_base
+mod im_scripts
+
+pub struct Pulled is
+    pub rootfs: string
+    pub digest: string
+    pub err:    string
+end
+
+fn fail(m: string) -> Pulled is return Pulled { rootfs: "", digest: "", err: m } end
+
+fn blob(layout: string, digest: string) -> string is
+    return layout + "/blobs/sha256/" + str::replace_all(digest, "sha256:", "")
+end
+
+;; A blob is used only if its content matches its name.
+fn verified(layout: string, digest: string) -> bool is
+    if !digest.starts_with("sha256:") || digest.len() != 71 is return false end
+    let h: string = im_base::out("sha256sum -- " + im_base::q(blob(layout, digest)) + " 2>/dev/null | cut -d' ' -f1")
+    return "sha256:" + h == digest
+end
+
+pub fn pull(reference: string) -> Pulled is
+    if im_base::sh("command -v skopeo >/dev/null") != 0 is return fail("skopeo is required to pull OCI images") end
+    let src: string = if reference.starts_with("oci:") || reference.starts_with("oci-archive:") ||
+        reference.starts_with("docker://") || reference.starts_with("containers-storage:")
+        then reference else "docker://" + reference
+    let mut from: string = src
+    let key: string = im_base::sysroot() + "/etc/hammer/cosign.pub"
+    if fs::exists(key) is
+        ;; a signing key is configured: only signed registry images are accepted,
+        ;; and exactly the verified digest is downloaded
+        if !src.starts_with("docker://") is return fail("unsigned source refused: " + key + " requires a signed registry image") end
+        if im_base::sh("command -v cosign >/dev/null") != 0 is return fail("cosign is required to verify the image signature") end
+        let name: string = str::slice(src, 9, src.len())
+        let digest0: string = im_base::out("t=$(mktemp) && skopeo inspect --raw " + im_base::q(src) +
+            " > $t && printf sha256: && sha256sum $t | cut -d' ' -f1; rm -f $t")
+        if digest0.len() != 71 is return fail("cannot resolve the digest of " + name) end
+        let repo_name: string = im_base::out("printf %s " + im_base::q(name) + " | sed -e 's/@.*//' -e 's/:[^:/]*$//'")
+        from = "docker://" + repo_name + "@" + digest0
+        if im_base::sh("cosign verify --key " + im_base::q(key) + " " + im_base::q(repo_name + "@" + digest0) + " >/dev/null") != 0 is
+            return fail("signature verification FAILED for " + name)
+        end
+        write("  Signature verified: " + digest0)
+    end
+    let layout: string = im_base::cache_dir() + "/oci-layout"
+    im_base::sh("rm -rf -- " + im_base::q(layout) + " && mkdir -p " + im_base::q(im_base::cache_dir()))
+    if im_base::sh("skopeo copy " + im_base::q(from) + " " + im_base::q("oci:" + layout + ":latest")) != 0 is
+        return fail("cannot pull " + reference)
+    end
+    let index: string = im_base::read_trim(layout + "/index.json")
+    let top: [string] = json::parse_array(json::get_raw(index, "manifests"))
+    if top.len() == 0 is return fail("image has no manifest") end
+    let mut digest: string = json::get_str(top[0], "digest")
+    if !verified(layout, digest) is return fail("manifest digest mismatch") end
+    let manifest: string = im_base::read_trim(blob(layout, digest))
+    let layers: [string] = json::parse_array(json::get_raw(manifest, "layers"))
+    if layers.len() == 0 is return fail("image has no layers") end
+
+    let dir: string = im_base::root() + "/images/" + str::slice(digest, 7, 19)
+    let rootfs: string = dir + "/rootfs"
+    if fs::exists(dir + "/complete") is return Pulled { rootfs: rootfs, digest: digest, err: "" } end
+    im_base::sh("rm -rf -- " + im_base::q(dir) + " && mkdir -p " + im_base::q(rootfs))
+    let s: string = im_base::script("layer", im_scripts::script_layer())
+    for l in layers is
+        let d: string = json::get_str(l, "digest")
+        if !verified(layout, d) is return fail("layer digest mismatch: " + d) end
+        if im_base::sh(im_base::q(im_base::wren_bin()) + " " + im_base::q(s) + " " + im_base::q(blob(layout, d)) + " " + im_base::q(rootfs)) != 0 is
+            return fail("cannot unpack layer " + d)
+        end
+    end
+    if !fs::exists(rootfs + "/var/lib/dpkg/status") is return fail("not a Debian-based image (no dpkg database)") end
+    fs::write(dir + "/complete", digest + "\n")
+    im_base::sh("rm -rf -- " + im_base::q(layout))
+    return Pulled { rootfs: rootfs, digest: digest, err: "" }
+end
