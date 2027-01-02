@@ -1,0 +1,650 @@
+use "std -> fs"      from "fs"
+use "std -> env"     from "env"
+use "std -> strings" from "str"
+
+mod im_base
+mod im_scripts
+mod im_tx
+mod im_capsule
+mod im_image
+mod internal
+mod ui
+mod cli
+
+pub fn handles(cmd: string) -> bool is
+    let own: [string] = ["init", "install", "in", "remove", "rm", "upgrade", "up", "dist-upgrade", "dup",
+        "sync", "update", "ref", "rebase", "rollback", "rb", "status", "st", "list", "ls", "history", "hi",
+        "run", "gc", "search", "se", "info", "show", "autoremove", "ar", "reinstall",
+        "_boot-start", "_boot-check", "_boot-complete", "diff", "hold", "unhold", "dedup", "auto-update", "sandbox", "help", "--help", "-h"]
+    return im_base::has(own, cmd)
+end
+
+fn core_ready() -> bool is return im_base::initialised() end
+
+fn need_root() -> string is
+    if im_base::sysroot() == "" && im_base::out("id -u") != "0" is return "this command must be run as root" end
+    return ""
+end
+
+fn flag(args: [string], f: string) -> bool is return im_base::has(args, f) end
+
+pub fn run(cmd: string, args: [string], flags: cli_types::GlobalFlags) -> string is
+    if cmd == "help" || cmd == "--help" || cmd == "-h" is
+        help()
+        return ""
+    end
+    if cmd == "run" is return run_app(args) end
+    if cmd == "status" || cmd == "st" is return status() end
+    if cmd == "list" || cmd == "ls" is return list() end
+    if cmd == "history" || cmd == "hi" is return history() end
+    if cmd == "diff" is return diff() end
+    if cmd == "search" || cmd == "se" is return apt_cache("search", args) end
+    if cmd == "info" || cmd == "show" is return apt_cache("show", args) end
+
+;; boot services run without the global lock: the health check waits for the
+    ;; boot to finish, and the boot itself must never wait for the health check
+    if cmd == "_boot-start" is
+        if core_ready() is im_capsule::publish_exports() end
+        return ""
+    end
+    if cmd == "_boot-check" is return boot_check() end
+    let re: string = need_root()
+    if re != "" is return re end
+    if cmd != "init" && !im_base::initialised() is return "not initialised — run: hammer init [--from <image|directory>]" end
+    fs::mkdir(im_base::root())
+    let lr: lock::LockResult = lock::user_lock(im_base::root())
+    if lr.err != "" is return lr.err end
+    let e: string = locked(cmd, args, flags)
+    lock::lock_release(lr.lock)
+    return e
+end
+
+fn locked(cmd: string, args: [string], flags: cli_types::GlobalFlags) -> string is
+    let names: [string] = cli_types::non_flag_args(args)
+    if cmd == "init" is return init(args) end
+    if cmd == "install" || cmd == "in" is return install(args, false) end
+    if cmd == "reinstall" is return system_apt(["install", "--reinstall"], names, false) end
+    if cmd == "remove" || cmd == "rm" is return remove(names, args) end
+    if cmd == "autoremove" || cmd == "ar" is return system_apt(["autoremove"], [], true) end
+    if cmd == "upgrade" || cmd == "up" || cmd == "dist-upgrade" || cmd == "dup" is return upgrade() end
+    if cmd == "sync" || cmd == "update" || cmd == "ref" is return sync() end
+    if cmd == "rebase" is return rebase(names) end
+    if cmd == "rollback" || cmd == "rb" is return rollback() end
+    if cmd == "gc" is return gc() end
+    if cmd == "_boot-complete" is return boot_complete() end
+    if cmd == "hold" || cmd == "unhold" is return hold(cmd, names) end
+    if cmd == "dedup" is return dedup() end
+    if cmd == "auto-update" is return auto_update(names) end
+    if cmd == "sandbox" is return sandbox(args) end
+    return "unknown command: " + cmd
+end
+
+;; ── init ─────────────────────────────────────────────────────────────────
+
+fn write_exec(path: string, body: string) is
+    fs::write(path, body)
+    im_base::sh("chmod 755 " + im_base::q(path))
+end
+
+fn core_mk(path: string) is im_base::sh("mkdir -p " + im_base::q(path)) end
+fn unit(path: string, body: string) is fs::write(path, body) end
+
+;; Boot integration lives inside every deployment (and is inherited).
+fn integrate(rootfs: string, rebuild: bool) -> string is
+    let r: string = im_base::q(rootfs)
+    if im_base::sh("mkdir -p " + r + "/usr/bin " + r + "/etc/profile.d " + r + "/etc/initramfs-tools/scripts/local-bottom " +
+        r + "/etc/systemd/system/multi-user.target.wants " + r + "/var/lib/dpkg " + r + "/proc " + r + "/sys " + r + "/dev " + r + "/run " + r + "/tmp") != 0 is
+        return "cannot prepare " + rootfs
+    end
+    let me: string = im_base::out("readlink -f /proc/" + to_string(compat::os_pid()) + "/exe")
+    if me != rootfs + "/usr/bin/hammer" && im_base::sh("cp -f -- " + im_base::q(me) + " " + im_base::q(rootfs + "/usr/bin/hammer")) != 0 is return "cannot copy hammer into the image" end
+    write_exec(rootfs + "/etc/initramfs-tools/scripts/local-bottom/hammer", im_scripts::script_initramfs_hammer())
+    write_exec(rootfs + "/etc/profile.d/hammer.sh",
+        "export PATH=\"$PATH:/hammer/exports/bin\"\nexport XDG_DATA_DIRS=\"${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:/hammer/exports/share\"\n")
+    core_mk(rootfs + "/usr/lib/hammer")
+    ;; the deployment carries its own interpreter, std and helpers
+    let lib: string = rootfs + "/usr/lib/hammer"
+    if lib + "/wren" != im_base::wren_bin() && im_base::sh("cp -f -- " + im_base::q(im_base::wren_bin()) + " " + im_base::q(lib + "/wren")) != 0 is
+        return "cannot copy the Wren interpreter into the image"
+    end
+    if im_base::std_dir() != lib + "/wren_modules/std" && im_base::sh("rm -rf -- " + im_base::q(lib + "/wren_modules/std") +
+        " && mkdir -p " + im_base::q(lib + "/wren_modules") + " && cp -rL -- " + im_base::q(im_base::std_dir()) + " " + im_base::q(lib + "/wren_modules/std")) != 0 is
+        return "cannot copy wren-std into the image"
+    end
+    ;; wren-std's installer leaves the modules root-only; users run capsules too
+    if im_base::sh("chmod -R a+rX -- " + im_base::q(lib)) != 0 is return "cannot set permissions on " + lib end
+    fs::write(lib + "/etcmerge.wren", im_scripts::script_etcmerge())
+    fs::write(lib + "/health.wren", im_scripts::script_health())
+    let sd: string = rootfs + "/etc/systemd/system/"
+    unit(sd + "hammer-boot.service", "[Unit]\nDescription=hammer: publish the applications of the booted deployment\nAfter=local-fs.target\nBefore=display-manager.service\n[Service]\nType=oneshot\nExecStart=/usr/bin/hammer _boot-start\n[Install]\nWantedBy=multi-user.target\n")
+    unit(sd + "hammer-health.service", "[Unit]\nDescription=hammer: check the health of a new deployment\n[Service]\nType=oneshot\nExecStart=/usr/bin/hammer _boot-check\nTimeoutStartSec=900\n")
+    unit(sd + "hammer-health.timer", "[Unit]\nDescription=hammer: check the health of a new deployment\n[Timer]\nOnBootSec=20\n[Install]\nWantedBy=timers.target\n")
+    unit(sd + "hammer-update.service", "[Unit]\nDescription=hammer: stage updates\nWants=network-online.target\nAfter=network-online.target\n[Service]\nType=oneshot\nExecStart=/usr/bin/hammer upgrade\nNice=10\nIOSchedulingClass=idle\n")
+    unit(sd + "hammer-update.timer", "[Unit]\nDescription=hammer: periodic updates\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=2h\nPersistent=true\n[Install]\nWantedBy=timers.target\n")
+    core_mk(sd + "timers.target.wants")
+    im_base::sh("ln -sfn ../hammer-boot.service " + r + "/etc/systemd/system/multi-user.target.wants/hammer-boot.service")
+    im_base::sh("ln -sfn ../hammer-health.timer " + r + "/etc/systemd/system/timers.target.wants/hammer-health.timer")
+    ;; rebuild the initramfs so it contains the hook (only when a kernel is present)
+    if rootfs == "" is
+        if im_base::sh("if ls /boot/vmlinuz-* >/dev/null 2>&1; then update-initramfs -u; fi") != 0 is return "update-initramfs failed" end
+    elsif rebuild is
+        if im_base::sh("if ls " + r + "/boot/vmlinuz-* >/dev/null 2>&1; then unshare -m sh -c " +
+            im_base::q("mount --rbind /dev " + rootfs + "/dev && mount -t proc proc " + rootfs + "/proc && chroot " + rootfs + " update-initramfs -u") + "; fi") != 0 is
+            return "update-initramfs failed"
+        end
+    end
+    return ""
+end
+
+fn init(args: [string]) -> string is
+    if im_base::initialised() is return "already initialised (see: hammer status)" end
+    let missing: string = im_base::wren_missing()
+    if missing != "" is return missing end
+    let mut from: string = "/"
+    let mut i: int = 0
+    while i + 1 < args.len() is
+        if args[i] == "--from" is from = args[i + 1] end
+        i += 1
+    end
+    im_base::sh("mkdir -p " + im_base::q(im_base::root() + "/state") + " " + im_base::q(im_base::root() + "/deployments") + " " +
+        im_base::q(im_base::root() + "/apps") + " " + im_base::q(im_base::cache_dir()) + " " + im_base::q(im_base::tmp_dir()))
+    let id: string = "0"
+    let dst: string = im_base::dep_root(id)
+    ;; --image REF: record where upgrades come from (installers use this)
+    let mut image_ref: string = ""
+    let mut digest: string = ""
+    let mut j: int = 0
+    while j + 1 < args.len() is
+        if args[j] == "--image" is image_ref = args[j + 1] end
+        j += 1
+    end
+    let mut src: string = from
+    if !fs::is_dir(from) is
+        let p: im_image::Pulled = im_image::pull(from)
+        if p.err != "" is return p.err end
+        image_ref = from
+        digest = p.digest
+        src = p.rootfs
+    end
+    ;; installing on the running system: its own initramfs needs the boot hook
+    if from == "/" && im_base::sysroot() == "" is
+        let ie0: string = integrate("", true)
+        if ie0 != "" is return ie0 end
+        src = ""
+    end
+    write("  Creating deployment 0 from " + from + " …")
+    im_base::sh("mkdir -p " + im_base::q(dst))
+    let rc: int = im_base::sh("rsync -aHAXx --numeric-ids --exclude='/hammer' --exclude='/proc/*' --exclude='/sys/*' " +
+        "--exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' --exclude='/home/*' --exclude='/mnt/*' --exclude='/media/*' " +
+        "--exclude='/var/cache/apt/archives/*.deb' --exclude='/swapfile' --exclude='/lost+found' " +
+        im_base::q(src + "/") + " " + im_base::q(dst + "/"))
+    if rc != 0 is return "copying the base system failed (is rsync installed?)" end
+    if src == "" && im_base::sh("mountpoint -q /boot") == 0 is
+        if im_base::sh("rsync -aHAXx --exclude=/efi /boot/ " + im_base::q(dst + "/boot/")) != 0 is return "copying /boot failed" end
+    end
+    if !fs::exists(dst + "/var/lib/dpkg/status") is return "source is not a Debian-based system" end
+    let ie: string = integrate(dst, src != "")
+    if ie != "" is return ie end
+    if im_base::sh("cp -a " + im_base::q(dst + "/etc") + " " + im_base::q(im_base::dep_dir(id) + "/etc.pristine")) != 0 is return "cannot record /etc" end
+    let empty: [string] = []
+    let e: string = im_base::info_save(id, im_base::Info { image: image_ref, digest: digest, layered: empty, apps: empty, note: "initial" })
+    if e != "" is return e end
+    let se: string = im_base::state_set("current", id)
+    if se != "" is return se end
+    write("  hammer is ready. Deployment 0 is current; reboot to run the system from it.")
+    return ""
+end
+
+;; ── packages ─────────────────────────────────────────────────────────────
+
+fn system_apt(verb: [string], pkgs: [string], allow_removals: bool) -> string is
+    let h: string = im_base::head()
+    let mut info: im_base::Info = im_base::info_load(h)
+    let mut a: [string] = []
+    for v in verb is a.push(v) end
+    for p in pkgs is a.push(p) end
+    let mut layered: [string] = []
+    for p in info.layered is layered.push(p) end
+    if verb[0] == "install" is
+        for p in pkgs is
+            if !im_base::has(layered, p) is layered.push(p) end
+        end
+    elsif verb[0] == "remove" || verb[0] == "purge" is
+        let mut kept: [string] = []
+        for p in layered is
+            if !im_base::has(pkgs, p) is kept.push(p) end
+        end
+        layered = kept
+    end
+    let next: im_base::Info = im_base::Info { image: info.image, digest: info.digest, layered: layered,
+        apps: info.apps, note: str::join(a, " ") }
+    return im_tx::commit_system(im_base::dep_root(h), next, false, allow_removals, a)
+end
+
+fn replace_app(apps: [string], name: string, r: string) -> [string] is
+    let mut o: [string] = []
+    for a in apps is
+        if im_capsule::ref_name(a) != name is o.push(a) end
+    end
+    if r != "" is o.push(r) end
+    return o
+end
+
+fn valid_pkg(n: string) -> bool is
+    return im_base::sh("printf %s " + im_base::q(n) + " | grep -Eq '^[a-z0-9][a-z0-9+._-]*(=[A-Za-z0-9.+:~-]+)?$'") == 0
+end
+
+fn valid_name(n: string) -> bool is
+    return im_base::sh("printf %s " + im_base::q(n) + " | grep -Eq '^[a-z0-9][a-z0-9+._-]*$'") == 0
+end
+
+;; Desktops, display managers, kernels and drivers are part of the system by nature.
+fn core_system_name(p: string) -> bool is
+    return im_base::sh("printf %s " + im_base::q(p) +
+        " | grep -Eq '^(linux-(image|headers|modules|generic)|firmware-|task-.*desktop|(kde-)?plasma-desktop$|kde-(full|standard)$|plasma-workspace|(kubuntu|ubuntu|xubuntu|lubuntu)-desktop$|gnome(-core|-shell)?$|xfce4$|sddm$|gdm3$|lightdm$|nvidia-driver|grub-|network-manager$)'") == 0
+end
+
+fn install(args: [string], unused: bool) -> string is
+    let mut name: string = ""
+    let mut pkgs: [string] = []
+    let mut i: int = 0
+    while i < args.len() is
+        if args[i] == "--name" && i + 1 < args.len() is
+            name = args[i + 1]
+            i += 2
+            continue
+        end
+        if !args[i].starts_with("-") is pkgs.push(args[i]) end
+        i += 1
+    end
+    if pkgs.len() == 0 is return "usage: hammer install <pkg…> [--app|--system] [--name N] [--no-recommends]" end
+    for p in pkgs is
+        if !valid_pkg(p) is return "invalid package name: " + p end
+    end
+    let recommends: bool = !flag(args, "--no-recommends")
+    let mut obvious: bool = false
+    for p in pkgs is
+        if core_system_name(p) is obvious = true end
+    end
+    if flag(args, "--system") || (obvious && !flag(args, "--app")) is
+        return system_apt(if recommends then ["install"] else ["install", "--no-install-recommends"], pkgs, flag(args, "--allow-removals"))
+    end
+    if name == "" is
+        let first: [string] = str::split(pkgs[0], "=")
+        name = first[0]
+    end
+    if !valid_name(name) is return "invalid application name: " + name end
+    let h: string = im_base::head()
+    let info: im_base::Info = im_base::info_load(h)
+    for a in info.apps is
+        if im_capsule::ref_name(a) == name is
+            for p in im_capsule::meta_get(im_capsule::app_dir(name, im_capsule::ref_rev(a)), "packages") is
+                if !im_base::has(pkgs, p) is pkgs.push(p) end
+            end
+        end
+    end
+    let b: im_capsule::Built = im_capsule::build(name, pkgs, im_base::dep_root(h), h, recommends, !flag(args, "--app"))
+    if b.err != "" is return b.err end
+    if b.system != "" is
+        write("  Installing into the system because " + b.system + ".")
+        return system_apt(if recommends then ["install"] else ["install", "--no-install-recommends"], pkgs, flag(args, "--allow-removals"))
+    end
+    let next: im_base::Info = im_base::Info { image: info.image, digest: info.digest, layered: info.layered,
+        apps: replace_app(info.apps, name, name + ":" + b.rev), note: "install app " + name }
+    return im_base::clone_record(h, next)
+end
+
+fn remove(names: [string], args: [string]) -> string is
+    if names.len() == 0 is return "usage: hammer remove <app|package…>" end
+    let h: string = im_base::head()
+    let info: im_base::Info = im_base::info_load(h)
+    let mut apps: [string] = info.apps
+    let mut system_pkgs: [string] = []
+    let mut removed_apps: [string] = []
+    for n in names is
+        let mut found: bool = false
+        for a in info.apps is
+            if im_capsule::ref_name(a) == n is found = true end
+        end
+        if found is
+            apps = replace_app(apps, n, "")
+            removed_apps.push(n)
+        else is
+            system_pkgs.push(n)
+        end
+    end
+    if removed_apps.len() > 0 is
+        let next: im_base::Info = im_base::Info { image: info.image, digest: info.digest, layered: info.layered,
+            apps: apps, note: "remove app " + str::join(removed_apps, " ") }
+        let e: string = im_base::clone_record(h, next)
+        if e != "" is return e end
+    end
+    if system_pkgs.len() > 0 is
+        let db: string = im_base::dep_root(im_base::head()) + "/var/lib/dpkg"
+        for p in system_pkgs is
+            if im_base::sh("dpkg-query --admindir=" + im_base::q(db) + " -W -f='${{Status}}' " + im_base::q(p) + " 2>/dev/null | grep -q 'ok installed'") != 0 is
+                return p + " is not installed"
+            end
+        end
+        return system_apt([if flag(args, "--purge") then "purge" else "remove"], system_pkgs, true)
+    end
+    return ""
+end
+
+fn sync() -> string is
+    let pe: string = im_tx::prepare_sources()
+    if pe != "" is return pe end
+    let work: string = im_base::tmp_dir() + "/sync"
+    im_tx::discard(work)
+    let rc: int = im_tx::run_tx(im_base::dep_root(im_base::head()), work, "capsule", "", false, false, ["update"])
+    im_tx::discard(work)
+    if rc != 0 is return "could not refresh the package index" end
+    write("  Package index updated.")
+    return ""
+end
+
+;; Rebuild every capsule against the newest base.
+fn rebuild_apps(only_outdated: bool) -> string is
+    let apps: [string] = im_base::info_load(im_base::head()).apps
+    for a in apps is
+        let name: string = im_capsule::ref_name(a)
+        if only_outdated && !im_capsule::outdated(name, im_capsule::ref_rev(a), im_base::dep_root(im_base::head())) is continue end
+        let dir: string = im_capsule::app_dir(name, im_capsule::ref_rev(a))
+        let pkgs: [string] = im_capsule::meta_get(dir, "packages")
+        let rec: [string] = im_capsule::meta_get(dir, "recommends")
+        let h: string = im_base::head()
+        write("  Rebuilding application " + name + " …")
+        let b: im_capsule::Built = im_capsule::build(name, pkgs, im_base::dep_root(h), h, rec.len() == 0 || rec[0] == "1", false)
+        if b.err != "" is
+            ui::eprint_line("  warning: " + name + " keeps its previous version: " + b.err)
+            continue
+        end
+        let info: im_base::Info = im_base::info_load(h)
+        let next: im_base::Info = im_base::Info { image: info.image, digest: info.digest, layered: info.layered,
+            apps: replace_app(info.apps, name, name + ":" + b.rev), note: "upgrade" }
+        let e: string = im_base::clone_record(h, next)
+        if e != "" is return e end
+    end
+    return ""
+end
+
+;; New base image with the layered packages applied on top.
+fn deploy_image(reference: string, p: im_image::Pulled) -> string is
+    let info: im_base::Info = im_base::info_load(im_base::head())
+    let base: string = im_base::cache_dir() + "/base-" + str::slice(p.digest, 7, 19)
+    im_tx::discard(base)
+    if im_base::sh("cp -a -- " + im_base::q(p.rootfs) + " " + im_base::q(base)) != 0 is return "cannot prepare the new base" end
+    let ie: string = integrate(base, true)
+    if ie != "" is return ie end
+    let mut a: [string] = ["install"]
+    for x in info.layered is a.push(x) end
+    let next: im_base::Info = im_base::Info { image: reference, digest: p.digest, layered: info.layered,
+        apps: info.apps, note: "image " + reference }
+    let e: string = sync()
+    if e != "" is return e end
+    let r: string = im_tx::commit_system(base, next, true, false, a)
+    im_tx::discard(base)
+    return r
+end
+
+fn upgrade() -> string is
+    let info: im_base::Info = im_base::info_load(im_base::head())
+    if info.image != "" is
+        let p: im_image::Pulled = im_image::pull(info.image)
+        if p.err != "" is return p.err end
+        if p.digest != info.digest is
+            write("  New base image: " + p.digest)
+            let e: string = deploy_image(info.image, p)
+            if e != "" is return e end
+            return rebuild_apps(false)
+        end
+        write("  Base image is up to date.")
+    end
+    let se: string = sync()
+    if se != "" is return se end
+    let before: string = im_base::head()
+    let ue: string = system_apt(["upgrade", "--with-new-pkgs"], [], false)
+    if ue != "" is return ue end
+    ;; capsules get security updates even when the system itself did not change
+    return rebuild_apps(im_base::head() == before)
+end
+
+fn rebase(names: [string]) -> string is
+    if names.len() != 1 is return "usage: hammer rebase <image reference>" end
+    let p: im_image::Pulled = im_image::pull(names[0])
+    if p.err != "" is return p.err end
+    let e: string = deploy_image(names[0], p)
+    if e != "" is return e end
+    return rebuild_apps(false)
+end
+
+;; ── deployments ──────────────────────────────────────────────────────────
+
+fn rollback() -> string is
+    if im_base::state_get("pending") != "" is
+        im_base::state_del("pending")
+        im_base::state_del("tries")
+        write("  Staged changes discarded; the running deployment stays.")
+        return ""
+    end
+    let prev: string = im_base::state_get("previous")
+    if prev == "" || !fs::is_dir(im_base::dep_root(prev)) is return "there is no previous deployment" end
+    let e: string = im_base::stage(prev)
+    if e != "" is return e end
+    write("  Deployment " + prev + " staged — reboot to roll back.")
+    return ""
+end
+
+fn boot_complete() -> string is
+    let b: string = im_base::booted()
+    let p: string = im_base::state_get("pending")
+    if p != "" && b == p is
+        let c: string = im_base::state_get("current")
+        let e: string = im_base::state_set("previous", c)
+        if e != "" is return e end
+        let e2: string = im_base::state_set("current", p)
+        if e2 != "" is return e2 end
+        im_base::state_del("pending")
+        im_base::state_del("tries")
+        write("  Deployment " + p + " is now current.")
+    end
+    im_capsule::publish_exports()
+    return ""
+end
+
+;; A new deployment becomes current only after it proves healthy. Otherwise
+;; reboot: the boot hook counts attempts and falls back to the current one.
+fn boot_check() -> string is
+    let p: string = im_base::state_get("pending")
+    if p == "" || im_base::booted() != p is return "" end
+    let log: string = im_base::root() + "/state/health.log"
+    if im_base::sh("/usr/lib/hammer/wren /usr/lib/hammer/health.wren 2>" + im_base::q(log)) == 0 is
+        let lr: lock::LockResult = lock::user_lock(im_base::root())
+        if lr.err != "" is return lr.err end
+        let e: string = boot_complete()
+        lock::lock_release(lr.lock)
+        return e
+    end
+    ui::eprint_line(im_base::read_trim(log))
+    ui::eprint_line("hammer: deployment " + p + " is unhealthy, rebooting (attempts left: " + im_base::state_get("tries") + ")")
+    im_base::sh("sync; systemctl reboot")
+    return "health check failed"
+end
+
+fn gc() -> string is
+    let keep: [string] = [im_base::state_get("current"), im_base::state_get("pending"), im_base::state_get("previous")]
+    let mut roots: [string] = []
+    let mut apps: [string] = []
+    for k in keep is
+        if k == "" is continue end
+        roots.push(im_base::out("realpath -m -- " + im_base::q(im_base::dep_root(k))))
+        for a in im_base::info_load(k).apps is apps.push(a) end
+    end
+    let mut n: int = 0
+    for id in im_base::deployment_ids() is
+        if im_base::has(keep, id) is continue end
+        ;; a tree still used by a kept (metadata-only) deployment stays
+        let owns: bool = im_base::sh("test ! -L " + im_base::q(im_base::dep_root(id))) == 0
+        if owns && im_base::has(roots, im_base::out("realpath -m -- " + im_base::q(im_base::dep_root(id)))) is continue end
+        im_tx::discard(im_base::dep_dir(id))
+        n += 1
+    end
+    for name in str::split(im_base::out("ls -1 " + im_base::q(im_base::root() + "/apps") + " 2>/dev/null"), "\n") is
+        if name == "" is continue end
+        for rev in str::split(im_base::out("ls -1 " + im_base::q(im_base::root() + "/apps/" + name)), "\n") is
+            if rev != "" && rev != "permissions" && !im_base::has(apps, name + ":" + rev) is im_tx::discard(im_capsule::app_dir(name, rev)) end
+        end
+        im_base::sh("rmdir " + im_base::q(im_base::root() + "/apps/" + name) + " 2>/dev/null")
+    end
+    im_base::sh("rm -rf -- " + im_base::q(im_base::tmp_dir()) + "/* " + im_base::q(im_base::cache_dir() + "/archives") + "/*.deb")
+    write("  Removed " + to_string(n) + " old deployment(s).")
+    return ""
+end
+
+;; ── maintenance ──────────────────────────────────────────────────────────
+
+fn hold(verb: string, names: [string]) -> string is
+    if names.len() == 0 is return "usage: hammer " + verb + " <package…>" end
+    for n in names is
+        if !valid_name(n) is return "invalid package name: " + n end
+    end
+    return system_apt([verb], names, false)
+end
+
+fn pkg_list(id: string, file: string) is
+    im_base::sh("dpkg-query --admindir=" + im_base::q(im_base::dep_root(id) + "/var/lib/dpkg") +
+        " -W -f='${{db:Status-Abbrev}} ${{Package}} ${{Version}}\\n' | awk '$1 ~ /^.i/ {{print $2, $3}}' | sort > " + im_base::q(file))
+end
+
+;; What the staged deployment changes compared with the running one.
+fn diff() -> string is
+    if !im_base::initialised() is return "not initialised — run: hammer init" end
+    let c: string = im_base::active()
+    let p: string = im_base::state_get("pending")
+    if p == "" || p == c is
+        write("  Nothing is staged.")
+        return ""
+    end
+    let a: string = im_base::out("mktemp")
+    let b: string = im_base::out("mktemp")
+    pkg_list(c, a)
+    pkg_list(p, b)
+    im_base::sh("awk 'NR==FNR{{o[$1]=$2; next}} !($1 in o){{print \"  + \" $1 \" \" $2; next}} o[$1]!=$2{{print \"  ~ \" $1 \" \" o[$1] \" -> \" $2}} {{delete o[$1]}} END{{for (k in o) print \"  - \" k \" \" o[k]}}' " +
+        im_base::q(a) + " " + im_base::q(b) + " | sort -k2; rm -f " + im_base::q(a) + " " + im_base::q(b))
+    let before_apps: [string] = im_base::info_load(c).apps
+    let after_apps: [string] = im_base::info_load(p).apps
+    for x in after_apps is
+        if !im_base::has(before_apps, x) is write("  app + " + x) end
+    end
+    for x in before_apps is
+        if !im_base::has(after_apps, x) is write("  app - " + x) end
+    end
+    return ""
+end
+
+;; Capsule layers are immutable once built, so identical files can share inodes.
+fn dedup() -> string is
+    if im_base::sh("command -v hardlink >/dev/null") != 0 is return "the 'hardlink' tool (util-linux) is required" end
+    if im_base::sh("hardlink -t " + im_base::q(im_base::root() + "/apps")) != 0 is return "deduplication failed" end
+    return ""
+end
+
+fn auto_update(names: [string]) -> string is
+    if names.len() != 1 || (names[0] != "on" && names[0] != "off") is return "usage: hammer auto-update on|off" end
+    let verb: string = if names[0] == "on" then "enable --now" else "disable --now"
+    if im_base::sh("systemctl " + verb + " hammer-update.timer") != 0 is return "systemctl failed" end
+    return ""
+end
+
+fn sandbox(args: [string]) -> string is
+    if args.len() < 2 || (args[1] != "strict" && args[1] != "host") is
+        return "usage: hammer sandbox <app> strict|host [--no-network]"
+    end
+    if !valid_name(args[0]) is return "invalid application name" end
+    if !fs::is_dir(im_base::root() + "/apps/" + args[0]) is return "no application named " + args[0] end
+    return im_capsule::perm_save(args[0], args[1], if flag(args, "--no-network") then "0" else "1")
+end
+
+;; ── queries ──────────────────────────────────────────────────────────────
+
+fn run_app(args: [string]) -> string is
+    if args.len() == 0 is return "usage: hammer run <app> [-- command args…]" end
+    let mut cmd: [string] = []
+    let mut i: int = 1
+    if args.len() > 1 && args[1] == "--" is i = 2 end
+    while i < args.len() is
+        cmd.push(args[i])
+        i += 1
+    end
+    return im_capsule::run(args[0], cmd)
+end
+
+fn status() -> string is
+    if !im_base::initialised() is return "not initialised — run: hammer init" end
+    let c: string = im_base::state_get("current")
+    let p: string = im_base::state_get("pending")
+    let i: im_base::Info = im_base::info_load(im_base::head())
+    write("  current : " + c)
+    write("  staged  : " + (if p == "" then "-" else p + " (active after reboot)"))
+    write("  previous: " + im_base::state_get("previous"))
+    write("  image   : " + (if i.image == "" then "-" else i.image + " " + i.digest))
+    write("  layered : " + str::join(i.layered, " "))
+    write("  apps    : " + str::join(i.apps, " "))
+    return ""
+end
+
+fn list() -> string is
+    if !im_base::initialised() is return "not initialised — run: hammer init" end
+    let i: im_base::Info = im_base::info_load(im_base::head())
+    let cur: [string] = im_base::info_load(im_base::state_get("current")).apps
+    for p in i.layered is write("  system  " + p) end
+    for a in i.apps is
+        let name: string = im_capsule::ref_name(a)
+        let pkgs: [string] = im_capsule::meta_get(im_capsule::app_dir(name, im_capsule::ref_rev(a)), "packages")
+        write("  app     " + name + "  [" + str::join(pkgs, " ") + "]" + (if im_base::has(cur, a) then "" else "  (after reboot)"))
+    end
+    return ""
+end
+
+fn history() -> string is
+    let c: string = im_base::state_get("current")
+    for id in im_base::deployment_ids() is
+        write("  " + (if id == c then "*" else " ") + " " + id + "  " + im_base::info_get(id, "created") + "  " + im_base::info_get(id, "note"))
+    end
+    return ""
+end
+
+fn apt_cache(verb: string, args: [string]) -> string is
+    if args.len() == 0 is return "usage: hammer " + verb + " <name>" end
+    let mut a: string = ""
+    for x in cli_types::non_flag_args(args) is a = a + " " + im_base::q(x) end
+    let pe: string = im_tx::prepare_sources()
+    let status: string = im_base::dep_root(im_base::head()) + "/var/lib/dpkg/status"
+    let mut o: string = "-o Dir::State::lists=" + im_base::q(im_base::cache_dir() + "/lists") + " -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= "
+    if im_base::initialised() is o = o + "-o Dir::State::status=" + im_base::q(status) + " " end
+    let src: string = im_base::cache_dir() + "/aptconf/sources.list"
+    if pe == "" && fs::exists(src) is o = o + "-o Dir::Etc::sourcelist=" + im_base::q(src) + " -o Dir::Etc::sourceparts=/dev/null " end
+    if im_base::sh("apt-cache " + o + verb + a) != 0 is return "apt-cache " + verb + " failed" end
+    return ""
+end
+
+fn help() is
+    write("")
+    write("  hammer — immutable edition (OCI base image + snapshots, active after reboot)")
+    write("")
+    write("    init [--from <image|dir>]        set up deployment 0")
+    write("    install <pkg…>                   application capsule, or system layer if needed")
+    write("        --app | --system | --name N | --no-recommends | --allow-removals")
+    write("    remove <app|pkg…> [--purge]      remove")
+    write("    run <app> [-- cmd…]              start an application from its capsule")
+    write("    upgrade | rebase <image>         new base image / package upgrades")
+    write("    rollback                         discard staged changes or go back")
+    write("    diff | hold | unhold | dedup     review, pin, save space")
+    write("    sandbox <app> strict|host        isolate an application [--no-network]")
+    write("    auto-update on|off               stage updates daily")
+    write("    sync | search | info             package index")
+    write("    status | list | history | gc     deployments")
+    write("")
+    write("  Other editions: bit build --release --features normal | oci")
+    write("")
+end
