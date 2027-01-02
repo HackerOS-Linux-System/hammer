@@ -10,6 +10,7 @@ mod system
 mod tools
 mod repo
 mod oci
+mod engine
 
 ;; hammer -> cli::cli_main
 ;;
@@ -80,6 +81,16 @@ pub fn run(argv: [string]) -> string is
     if cmd == "features" is
         build_mode::features_print(build_mode::features_current())
         return ""
+    end
+    if build_mode::immutable_edition() is
+        if im_cmd::handles(cmd) is return im_cmd::run(cmd, rest, flags) end
+        ;; repository and key configuration is shared with the other editions
+        let shared: [string] = ["repo", "key", "mirror", "hk", "completion", "self-update", "selfupdate"]
+        let mut ok: bool = false
+        for c in shared is
+            if c == cmd is ok = true end
+        end
+        if !ok is return "unknown command '" + cmd + "' — try: hammer help" end
     end
     if cmd == "oci" is return run_oci(rest) end
     if cmd == "help" || cmd == "--help" || cmd == "-h" || cmd == "" is
@@ -244,7 +255,7 @@ end
 
 fn run_oci(rest: [string]) -> string is
     if !build_mode::oci_mode() is
-        return "'hammer oci' is only available in builds compiled with oci-mode (bit build-oci = bit build --features oci-mode).\n    This binary was built without it (run 'hammer features' to check)."
+        return "'hammer oci' is only available in builds compiled with the oci feature (bit build --release --features oci).\n    This binary was built without it (run 'hammer features' to check)."
     end
     return oci_cmd::run(rest)
 end
