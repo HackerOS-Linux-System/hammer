@@ -952,11 +952,13 @@ pub fn cache_update(sources: repo::SourcesList, client: download::HttpClient) ->
     else is
         if fs::exists(marker) is fs::remove(marker) end
     end
+    if ok_count == 0 && err_count > 0 is return "no repository could be synced — the package index was not updated" end
     return ""
 end
 
 ;; Odpowiednik `sync_all()`. "" = Ok.
 pub fn sync_all() -> string is
+    if system("command -v xz >/dev/null 2>&1") != 0 is return "the 'xz' tool is missing (install xz-utils)" end
     let lr: repo::RepoLoad = repo::load()
     if lr.err != "" is return lr.err end
     return cache_update(lr.list, download::client_new())
