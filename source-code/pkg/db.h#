@@ -139,6 +139,9 @@ pub struct InstalledDb is
     ;; uniewazniane w apply() — kazdy zapis przechodzi przez apply.
     pub names_ready: bool
     pub names_idx:   any
+    ;; merged list_all() result; H# never frees memory, so build it once
+    pub all_ready:   bool
+    pub all_list:    [InstalledPackage]
 end
 
 ;; ── Sciezka bazy ─────────────────────────────────────────────────────────
@@ -278,7 +281,7 @@ impl InstalledDb is
         let dir: string = compat::path_parent(db_file)
         if dir != "" && !fs::exists(dir) is fs::mkdir(dir) end
         let h: string = db_file
-        let db: InstalledDb = InstalledDb { handle: h, use_dpkg_fallback: fallback, dpkg_ready: false, dpkg_list: [], dpkg_idx: col::hashmap_new(), names_ready: false, names_idx: col::hashmap_new() }
+        let db: InstalledDb = InstalledDb { handle: h, use_dpkg_fallback: fallback, dpkg_ready: false, dpkg_list: [], dpkg_idx: col::hashmap_new(), names_ready: false, names_idx: col::hashmap_new(), all_ready: false, all_list: [] }
         ;; `foreign_keys` dziala per polaczenie; przy modelu "jeden proces
         ;; sqlite3 na zapytanie" ustawienie jest no-op, ale zachowujemy
         ;; je dla zgodnosci z Rust (tabele i tak nie definiuja FK).
@@ -330,6 +333,7 @@ impl InstalledDb is
     ;; Uniewaznia pamiec podreczna dpkg (np. po zewnetrznej zmianie /var/lib/dpkg/status).
     pub fn dpkg_refresh(self) is
         self.dpkg_ready = false
+        self.all_ready = false
     end
 
     pub fn is_installed(self, name: string) -> bool is
@@ -351,9 +355,12 @@ impl InstalledDb is
     end
 
     pub fn get(self, name: string) -> InstalledPackage? is
-        let rows: [string] = run_rows(self,
-            "SELECT " + pkg_columns() + " FROM installed WHERE name = " + q(name))
-        if rows.len() > 0 is return row_to_pkg(rows[0]) end
+        self.is_installed(name)   ;; loads the name index once
+        if col::hashmap_contains(self.names_idx, name) is
+            let rows: [string] = run_rows(self,
+                "SELECT " + pkg_columns() + " FROM installed WHERE name = " + q(name))
+            if rows.len() > 0 is return row_to_pkg(rows[0]) end
+        end
         if self.use_dpkg_fallback is
             self.dpkg_load()
             if col::hashmap_contains(self.dpkg_idx, name) is
@@ -364,6 +371,14 @@ impl InstalledDb is
     end
 
     pub fn list_all(self) -> [InstalledPackage] is
+        if !self.all_ready is
+            self.all_list = self.list_all_uncached()
+            self.all_ready = true
+        end
+        return self.all_list
+    end
+
+    fn list_all_uncached(self) -> [InstalledPackage] is
         let rows: [string] = run_rows(self,
             "SELECT " + pkg_columns() + " FROM installed ORDER BY name")
         let mut out: [InstalledPackage] = []
@@ -378,14 +393,12 @@ impl InstalledDb is
         self.dpkg_load()
         let from_dpkg: [InstalledPackage] = self.dpkg_list
         let mut j: int = 0
+        let known_names: any = col::hashmap_new()
+        for o in out is
+            col::hashmap_insert(known_names, o.name, "1")
+        end
         while j < from_dpkg.len() is
-            let mut known: bool = false
-            let mut k: int = 0
-            while k < out.len() is
-                if out[k].name == from_dpkg[j].name is known = true end
-                k += 1
-            end
-            if !known is out.push(from_dpkg[j]) end
+            if !col::hashmap_contains(known_names, from_dpkg[j].name) is out.push(from_dpkg[j]) end
             j += 1
         end
         return sort_by_name(out)
@@ -427,6 +440,7 @@ impl InstalledDb is
     ;; "" = Ok, inaczej komunikat bledu sqlite3.
     fn apply(self, batch: string) -> string is
         self.names_ready = false
+        self.all_ready = false
         let out: string = sql_run(self.handle, "BEGIN; " + batch + " COMMIT;")
         if is_sql_error(out) is return out end
         return ""
