@@ -1,6 +1,6 @@
 [package]
 -> name        => libhammer
--> version     => 0.5.0
+-> version     => 0.8.0
 -> description => Rdzen hammer (parsowanie wersji/zaleznosci/control/.deb, solver, digest, baza zainstalowanych) jako biblioteka H#. Status modul-po-module: PORT_STATUS.md w korzeniu repo.
 -> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
 -> license     => Apache-2.0
