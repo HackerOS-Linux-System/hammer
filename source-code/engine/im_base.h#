@@ -1,0 +1,191 @@
+use "std -> fs"      from "fs"
+use "std -> env"     from "env"
+use "std -> strings" from "str"
+use "std -> process" from "proc"
+use "std -> conv"    from "conv"
+
+;; HAMMER_SYSROOT relocates the whole state (used for installers and tests).
+pub fn sysroot() -> string is return env::get_or("HAMMER_SYSROOT", "") end
+pub fn root() -> string is return sysroot() + "/hammer" end
+pub fn cache_dir() -> string is return root() + "/cache" end
+pub fn tmp_dir() -> string is return root() + "/tmp" end
+
+pub fn q(s: string) -> string is
+    return "'" + str::replace_all(s, "'", "'\\''") + "'"
+end
+
+pub fn sh(cmd: string) -> int is return system(cmd) end
+
+pub fn out(cmd: string) -> string is return str::trim(proc::shell(cmd)) end
+
+pub fn words(s: string) -> [string] is
+    let parts: [string] = str::split(s, " ")
+    let mut o: [string] = []
+    for p in parts is
+        if p != "" is o.push(p) end
+    end
+    return o
+end
+
+pub fn has(list: [string], v: string) -> bool is
+    for x in list is
+        if x == v is return true end
+    end
+    return false
+end
+
+pub fn read_trim(path: string) -> string is
+    if !fs::exists(path) is return "" end
+    return str::trim(fs::read(path))
+end
+
+;; write + rename, so a power cut never leaves a half-written state file
+pub fn write_atomic(path: string, content: string) -> string is
+    let t: string = path + ".new"
+    if !fs::write(t, content) is return "cannot write " + t end
+    if sh("sync -- " + q(t) + " && mv -f -- " + q(t) + " " + q(path)) != 0 is return "cannot replace " + path end
+    return ""
+end
+
+pub fn state_get(name: string) -> string is return read_trim(root() + "/state/" + name) end
+
+pub fn state_set(name: string, val: string) -> string is
+    return write_atomic(root() + "/state/" + name, val + "\n")
+end
+
+pub fn state_del(name: string) is
+    sh("rm -f -- " + q(root() + "/state/" + name))
+end
+
+pub fn initialised() -> bool is return state_get("current") != "" end
+
+;; The deployment a new transaction builds upon (stacks on a staged one).
+pub fn head() -> string is
+    let p: string = state_get("pending")
+    if p != "" is return p end
+    return state_get("current")
+end
+
+pub fn booted() -> string is
+    let e: string = env::get_or("HAMMER_BOOTED", "")
+    if e != "" is return e end
+    return read_trim("/run/hammer/booted")
+end
+
+;; The deployment the machine is running right now.
+pub fn active() -> string is
+    let b: string = booted()
+    if b != "" && sh("test -d " + q(root() + "/deployments/" + b)) == 0 is return b end
+    return state_get("current")
+end
+
+pub fn dep_dir(id: string) -> string is return root() + "/deployments/" + id end
+pub fn dep_root(id: string) -> string is return dep_dir(id) + "/rootfs" end
+
+;; HackerOS Wren (wren-console) runs the helpers; its standard library is the
+;; wren-std package installed as <dir>/wren_modules/std.
+pub fn wren_bin() -> string is
+    let e: string = env::get_or("HAMMER_WREN", "")
+    if e != "" is return e end
+    return out("command -v wren || echo /usr/lib/hammer/wren")
+end
+
+pub fn std_dir() -> string is
+    return env::get_or("HAMMER_WREN_STD", "/usr/lib/hammer/wren_modules/std")
+end
+
+pub fn wren_missing() -> string is
+    if sh("test -x " + q(wren_bin())) != 0 is return "the HackerOS Wren interpreter is required (hpm install wren), or set HAMMER_WREN" end
+    if !fs::exists(std_dir() + "/sys.wren") is return "wren-std not found in " + std_dir() + " (or set HAMMER_WREN_STD)" end
+    return ""
+end
+
+;; Put a helper into `dir`, with wren_modules next to it so imports resolve.
+pub fn script_in(dir: string, name: string, body: string) -> string is
+    sh("mkdir -p -- " + q(dir + "/wren_modules") + " && ln -sfn -- " + q(std_dir()) + " " + q(dir + "/wren_modules/std"))
+    let p: string = dir + "/" + name + ".wren"
+    fs::write(p, body)
+    return p
+end
+
+pub fn script(name: string, body: string) -> string is
+    return script_in(tmp_dir(), name, body)
+end
+
+;; ── deployment metadata: key=value lines ─────────────────────────────────
+
+pub fn info_get(id: string, key: string) -> string is
+    let p: string = dep_dir(id) + "/info"
+    if !fs::exists(p) is return "" end
+    let prefix: string = key + "="
+    let lines: [string] = str::split(fs::read(p), "\n")
+    for l in lines is
+        if l.starts_with(prefix) is return str::slice(l, prefix.len(), l.len()) end
+    end
+    return ""
+end
+
+pub struct Info is
+    pub image:    string
+    pub digest:   string
+    pub layered:  [string]
+    pub apps:     [string]    ;; "name:rev"
+    pub note:     string
+end
+
+pub fn info_load(id: string) -> Info is
+    return Info {
+        image: info_get(id, "image"), digest: info_get(id, "digest"),
+        layered: words(info_get(id, "layered")), apps: words(info_get(id, "apps")),
+        note: info_get(id, "note")
+    }
+end
+
+pub fn info_save(id: string, i: Info) -> string is
+    let body: string = "image=" + i.image + "\ndigest=" + i.digest +
+        "\nlayered=" + str::join(i.layered, " ") + "\napps=" + str::join(i.apps, " ") +
+        "\nnote=" + i.note + "\ncreated=" + out("date -u +%Y-%m-%dT%H:%M:%SZ") + "\n"
+    return write_atomic(dep_dir(id) + "/info", body)
+end
+
+pub fn deployment_ids() -> [string] is
+    let text: string = out("ls -1 -- " + q(root() + "/deployments") + " 2>/dev/null | sort -n")
+    let mut o: [string] = []
+    for l in str::split(text, "\n") is
+        if l != "" is o.push(l) end
+    end
+    return o
+end
+
+pub fn next_id() -> string is
+    let ids: [string] = deployment_ids()
+    if ids.len() == 0 is return "0" end
+    return to_string(conv::str_to_int(ids[ids.len() - 1]) + 1)
+end
+
+;; Stage `id` for the next boot (3 attempts before automatic fallback).
+pub fn stage(id: string) -> string is
+    sh("rm -f -- " + q(root() + "/state/merged-" + id) + " " + q(root() + "/state/var-seeded-" + id))
+    let e: string = state_set("tries", "3")
+    if e != "" is return e end
+    return state_set("pending", id)
+end
+
+;; New deployment that shares the root tree of `parent` (only metadata differs).
+pub fn clone_record(parent: string, i: Info) -> string is
+    let id: string = next_id()
+    let d: string = dep_dir(id)
+    let real: string = out("realpath -- " + q(dep_root(parent)))
+    let real_dir: string = out("dirname -- " + q(real))
+    let rel: string = out("realpath --relative-to=" + q(root() + "/deployments/" + id) + " -m -- " + q(real_dir))
+    if sh("mkdir -p -- " + q(d) + " && ln -s " + q(rel + "/rootfs") + " " + q(d + "/rootfs") +
+          " && ln -s " + q(rel + "/etc.pristine") + " " + q(d + "/etc.pristine")) != 0 is
+        return "cannot create deployment " + id
+    end
+    let e: string = info_save(id, i)
+    if e != "" is return e end
+    let se: string = stage(id)
+    if se != "" is return se end
+    write("  Staged deployment " + id + " — reboot to activate.")
+    return ""
+end
