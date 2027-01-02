@@ -1,3 +1,5 @@
+mod engine
+mod build_mode
 use "std -> fs"      from "fs"
 use "std -> strings" from "str"
 use "std -> process"    from "proc"
@@ -542,6 +544,58 @@ end
 
 ;; ── execute_transaction_normal ───────────────────────────────────────────
 
+fn apt_local_cmd() -> string is
+    return "apt-get -y --no-install-recommends -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Sandbox::User=root"
+end
+
+;; Fallback: let apt add the companion upgrades (exact-version siblings of an
+;; upgraded package) from the same repositories hammer is configured with.
+fn apt_complete_plan(tail: string) -> string is
+    let dir: string = "/var/lib/hammer/apt"
+    write("  " + ui::yellow_bold("!") + " Completing the plan with apt (companion upgrades)…")
+    let e: string = im_tx::write_sources(dir)
+    if e != "" is return e end
+    let mut opts: string = " -o Dir::State::lists=" + dir + "/lists"
+    if fs::exists(dir + "/sources.list") is
+        opts = opts + " -o Dir::Etc::sourcelist=" + dir + "/sources.list -o Dir::Etc::sourceparts=/dev/null"
+    end
+    system("mkdir -p " + dir + "/lists/partial")
+    if system(apt_local_cmd() + opts + " update") != 0 is return "could not refresh the package lists for apt" end
+    if system(apt_local_cmd() + opts + tail) != 0 is
+        return "apt/dpkg could not install the packages (run: hammer repair)"
+    end
+    return ""
+end
+
+;; hammer's solver cannot hold very large plans (H# never frees memory: a full
+;; desktop exhausted 4 GB). Plans above this size are resolved by apt instead,
+;; from the same repositories. Returns "small" when hammer should handle it.
+pub fn apt_large_plan(verb: string, names: [string], yes: bool, recommends: bool) -> string is
+    if system("command -v apt-get >/dev/null 2>&1") != 0 is return "small" end
+    let mut quoted: string = ""
+    for n in names is
+        if compat::str_index_of(n, "/") >= 0 || n.ends_with(".deb") is return "small" end
+        quoted = quoted + " " + shq(n)
+    end
+    let dir: string = "/var/lib/hammer/apt"
+    let e: string = im_tx::write_sources(dir)
+    if e != "" is return e end
+    system("mkdir -p " + dir + "/lists/partial")
+    let mut opts: string = " -o Dir::State::lists=" + dir + "/lists"
+    if fs::exists(dir + "/sources.list") is
+        opts = opts + " -o Dir::Etc::sourcelist=" + dir + "/sources.list -o Dir::Etc::sourceparts=/dev/null"
+    end
+    let base: string = "apt-get -o APT::Sandbox::User=root -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold" + opts
+    let args: string = " " + verb + (if recommends then "" else " --no-install-recommends") + quoted
+    if system(base + " -qq --error-on=any update") != 0 is return "could not refresh the package lists" end
+    if system(base + " -s" + args + " >/dev/null") != 0 is return "apt cannot satisfy this request (see the messages above)" end
+    let count: string = str::trim(proc::shell(base + " -s" + args + " 2>/dev/null | grep -c '^Inst '"))
+    if conv::str_to_int(count) <= 300 is return "small" end
+    write("  " + ui::yellow_bold("!") + " Large plan (" + count + " packages): resolving with apt.")
+    if system(base + (if yes then " -y" else "") + args) != 0 is return "apt could not complete the transaction" end
+    return ""
+end
+
 pub fn execute_transaction_normal(ctx: TransactionContext, note: string) -> string is
     let plan: solver::TransactionPlan = ctx.plan
     let idb: db::InstalledDb = ctx.db
@@ -577,63 +631,38 @@ pub fn execute_transaction_normal(ctx: TransactionContext, note: string) -> stri
         let vderr: string = verify_downloads(downloads)
         if vderr != "" is return vderr end
 
-        ;; ── Instalacja wprost na / ───────────────────────────────────
-        let staging: string = build_mode::staging_dir()
-        fs::mkdir(staging)
-        if !fs::is_dir(staging) is return "Cannot create " + staging end
-
-        let n_pkgs: int = downloads.len()
-        let sb: sandbox::PostinstSandbox = sandbox::sandbox_new()
+        ;; ── Instalacja przez dpkg (apt jako porzadkujacy frontend) ───
+        ;; The hammer solver chose and verified the set; apt/dpkg unpack and
+        ;; configure it (Pre-Depends order, preinst/postinst, triggers,
+        ;; conffiles) and record it in the system package database.
+        let mut files: [string] = []
+        let mut deps: [string] = []
         let mut i: int = 0
         while i < downloads.len() is
             let dl: download::DownloadResult = downloads[i]
+            files.push(shq(dl.path))
+            if !contains_str(ctx.explicit, dl.package.name) && !idb.is_installed(dl.package.name) is
+                deps.push(shq(dl.package.name))
+            end
             i += 1
-            let pkg: package::Package = dl.package
-            write("  " + ui::cyan("[" + to_string(i) + "/" + to_string(n_pkgs) + "]") + " Unpacking " + ui::bold(pkg.name) + "…")
-
-            let pr: deb::ParseResult = deb::parse_file(dl.path)
-            if pr.deb == nil is return "Parse .deb: " + pr.err end
-            let dd: deb::DebPackage = pr.deb
-
-            ;; prerm przy aktualizacji
-            if idb.is_installed(pkg.name) is
-                if dd.prerm != nil is
-                    let prerm: string = dd.prerm
-                    sandbox::run_prerm_script(sb, pkg.name, prerm)
-                end
-            end
-
-            ;; rozpakowanie na /
-            let ex: deb::ExtractResult = deb::unpack(dd, "/")
-            if ex.err != "" is
-                deb::cleanup(dd)
-                return "Unpack: " + ex.err
-            end
+        end
+        let keep: string = if plan.to_remove.len() == 0 && plan.to_autoremove.len() == 0 then " --no-remove" else ""
+        let tail: string = keep + " install --reinstall --allow-downgrades " + str::join(files, " ")
+        if system(apt_local_cmd() + tail) != 0 is
+            let fe: string = apt_complete_plan(tail)
+            if fe != "" is return fe end
+        end
+        if deps.len() > 0 is system("apt-mark auto " + str::join(deps, " ") + " >/dev/null 2>&1") end
+        i = 0
+        while i < downloads.len() is
+            let pkg: package::Package = downloads[i].package
+            i += 1
             log::pkg("install-normal", pkg.name, pkg.version)
-
-            ;; postinst
-            if dd.postinst != nil is
-                let postinst: string = dd.postinst
-                let rr: sandbox::RunResult = sandbox::run_postinst(sb, pkg.name, postinst)
-                if !rr.ok is
-                    deb::cleanup(dd)
-                    return rr.err
-                end
-                if rr.result.exit_code != 0 is
-                    log::warn("postinst " + pkg.name + " exit " + to_string(rr.result.exit_code))
-                end
-            end
-
-            ;; conffiles (patrz D)
-            conffiles::register_package_conffiles(pkg.name)
-            deb::cleanup(dd)
-
-            ;; wpis w bazie
             let reason: db::InstallReason = if contains_str(ctx.explicit, pkg.name) then db::InstallReason::User else db::InstallReason::Dependency
-            let ierr: string = idb.record_install_and_sync(pkg, reason, "", 0)
+            let ierr: string = idb.record_install(pkg, reason, "", 0)
             if ierr != "" is return ierr end
         end
-        write("  " + ui::bright_green("✔") + " Installed " + ui::bold(to_string(n_pkgs)) + " package(s).")
+        write("  " + ui::bright_green("✔") + " Installed " + ui::bold(to_string(downloads.len())) + " package(s).")
     end
 
     ;; ── Usuniecia (to_remove + to_autoremove) ────────────────────────
@@ -649,32 +678,20 @@ pub fn execute_transaction_normal(ctx: TransactionContext, note: string) -> stri
         r2 += 1
     end
 
-    let mut n: int = 0
-    while n < names.len() is
-        let name: string = names[n]
-        n += 1
-        write("  " + ui::red("✘") + " Removing " + ui::bold(name) + "…")
-
-        let prerm: string? = find_maintainer_script(name, "prerm")
-        if prerm != nil is
-            let sp: string = prerm
-            let sb: sandbox::PostinstSandbox = sandbox::sandbox_new()
-            sandbox::run_prerm_script(sb, name, if fs::exists(sp) then fs::read(sp) else "")
+    if names.len() > 0 is
+        let mut quoted: [string] = []
+        for name in names is
+            write("  " + ui::red("✘") + " Removing " + ui::bold(name) + "…")
+            quoted.push(shq(name))
         end
-
-        let rerr: string = remove_package_files(name, "/")
-        if rerr != "" is return rerr end
-
-        let postrm: string? = find_maintainer_script(name, "postrm")
-        if postrm != nil is
-            let sp: string = postrm
-            let sb: sandbox::PostinstSandbox = sandbox::sandbox_new()
-            sandbox::run_postrm_script(sb, name, if fs::exists(sp) then fs::read(sp) else "", "remove")
+        if system(apt_local_cmd() + " remove " + str::join(quoted, " ")) != 0 is
+            return "apt/dpkg could not remove the packages (run: hammer repair)"
         end
-
-        let derr: string = idb.remove(name)
-        if derr != "" is return derr end
-        log::pkg("remove-normal", name, "")
+        for name in names is
+            let derr: string = idb.remove(name)
+            if derr != "" is return derr end
+            log::pkg("remove-normal", name, "")
+        end
     end
 
     run_hook("post-transaction", note)
