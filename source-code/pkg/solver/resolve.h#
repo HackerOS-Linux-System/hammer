@@ -330,7 +330,9 @@ fn ctx_mark_to_install(ctx0: ResolveCtx, pkg: package::Package, reason: int) -> 
     ;; Straznik cyklu
     if contains_str(ctx.resolving, pkg.name) is return ctx end
     if ctx_planned(ctx, pkg.name) is return ctx end
-    if s.idb.is_installed(pkg.name) && reason != reason_explicit() is return ctx end
+;; an installed dependency is skipped only if no newer candidate was selected
+    ;; to satisfy a version constraint (the caller checked the group is unmet)
+    if s.idb.is_installed(pkg.name) && reason != reason_explicit() && !should_upgrade(ctx, pkg) is return ctx end
 
     ctx.resolving = append_str(ctx.resolving, pkg.name)
 
@@ -462,10 +464,10 @@ fn ctx_resolve_dep_field(ctx0: ResolveCtx, requester: package::Package, dep_str:
 end
 
 ;; Czy ograniczenie alternatywy jest spelnione przez wersje `ver`.
-fn alt_ok_for(alt: package::DepAlternative, ver: string) -> bool is
+fn alt_ok_for(m: provides::ProvidesMap, alt: package::DepAlternative, name: string, ver: string) -> bool is
     if alt.constraint == nil is return true end
     let c: package::VersionConstraint = alt.constraint
-    return version::satisfies(ver, package::op_to_str(c.op), c.version)
+    return provides::capability_satisfies(m, alt.name, name, ver, package::op_to_str(c.op), c.version)
 end
 
 ;; Co najmniej jedna alternatywa jest spelniona (zainstalowana albo w planie).
@@ -483,7 +485,7 @@ fn ctx_or_group_satisfied(ctx: ResolveCtx, group: package::DepGroup) -> bool is
                 let io: db::InstalledPackage? = s.idb.get(p)
                 if io != nil is
                     let inst: db::InstalledPackage = io
-                    if alt_ok_for(alt, inst.version) is return true end
+                    if alt_ok_for(ctx.pmap, alt, p, inst.version) is return true end
                 end
             end
             pi += 1
@@ -491,7 +493,7 @@ fn ctx_or_group_satisfied(ctx: ResolveCtx, group: package::DepGroup) -> bool is
         let mut qi: int = 0
         while qi < providers.len() is
             if ctx_planned(ctx, providers[qi]) is
-                if alt_ok_for(alt, ctx_planned_pkg(ctx, providers[qi]).version) is return true end
+                if alt_ok_for(ctx.pmap, alt, providers[qi], ctx_planned_pkg(ctx, providers[qi]).version) is return true end
             end
             qi += 1
         end
@@ -517,7 +519,7 @@ fn ctx_pick_best_alternative(ctx: ResolveCtx, group: package::DepGroup) -> packa
             let po: package::Package? = cache::cache_get(s.cache, providers[pi])
             if po != nil is
                 let pkg: package::Package = po
-                if alt_ok_for(alt, pkg.version) is
+                if alt_ok_for(ctx.pmap, alt, pkg.name, pkg.version) is
                     let mut score: int = 0
                     if s.idb.is_installed(pkg.name) is
                         score += 1000
@@ -916,7 +918,7 @@ fn fix_group_satisfied(s: solver::Solver, pmap: provides::ProvidesMap, group: pa
                 let io: db::InstalledPackage? = s.idb.get(providers[pi])
                 if io != nil is
                     let ip: db::InstalledPackage = io
-                    if alt_ok_for(alt, ip.version) is return true end
+                    if alt_ok_for(pmap, alt, providers[pi], ip.version) is return true end
                 end
             end
             pi += 1
@@ -1063,7 +1065,7 @@ fn resolve_replaces_with_provides(pkg: package::Package, idb: db::InstalledDb, p
                 let io: db::InstalledPackage? = idb.get(candidates[ci])
                 if io != nil is
                     let inst: db::InstalledPackage = io
-                    if alt_ok_for(alt, inst.version) && !contains_str(to_remove, candidates[ci]) is
+                    if alt_ok_for(pmap, alt, candidates[ci], inst.version) && !contains_str(to_remove, candidates[ci]) is
                         to_remove.push(candidates[ci])
                     end
                 end
@@ -1232,7 +1234,7 @@ fn ctx_run_sat_verification(ctx0: ResolveCtx) -> ResolveCtx is
                                 let po: package::Package? = cache::cache_get(s.cache, provider)
                                 if po != nil is
                                     let pp: package::Package = po
-                                    applies = alt_ok_for(alt, pp.version)
+                                    applies = alt_ok_for(ctx.pmap, alt, provider, pp.version)
                                 end
                             end
                             if applies is
