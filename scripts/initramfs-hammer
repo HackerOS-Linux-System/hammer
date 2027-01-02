@@ -1,0 +1,87 @@
+#!/bin/sh
+# hammer: switch the root filesystem to the selected deployment (initramfs-tools).
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in prereqs) prereqs; exit 0 ;; esac
+
+R=${rootmnt:-/root}
+S=$R/hammer/state
+[ -f $S/current ] || exit 0
+
+mount -o remount,rw $R 2>/dev/null || true
+id=""
+for a in $(cat ${HAMMER_CMDLINE:-/proc/cmdline}); do
+  case $a in hammer.deployment=*) id=${a#hammer.deployment=} ;; esac
+done
+if [ -z "$id" ] && [ -f $S/pending ]; then
+  tries=$(cat $S/tries 2>/dev/null || echo 0)
+  if [ "$tries" -gt 0 ]; then
+    echo $((tries - 1)) > $S/tries
+    id=$(cat $S/pending)
+  else
+    echo "hammer: deployment $(cat $S/pending) failed to boot, falling back" >&2
+    mv $S/pending $S/failed
+  fi
+fi
+[ -n "$id" ] || id=$(cat $S/current)
+D=$R/hammer/deployments/$id/rootfs
+if [ ! -d $D/usr ]; then
+  echo "hammer: deployment $id is missing, using current" >&2
+  id=$(cat $S/current)
+  D=$R/hammer/deployments/$id/rootfs
+fi
+[ -d $D/usr ] || exit 0
+
+mkdir -p /hammer-root /hammer-phys
+# First boot(s) of a staged deployment: carry the administrator's /etc changes
+# into it. Done here (not at shutdown) so a power cut cannot skip it; the marker
+# is written only after success and the merge is safe to repeat.
+cur=$(cat $S/current)
+if [ "$id" != "$cur" ] && [ -f $S/pending ] && [ "$id" = "$(cat $S/pending)" ] && [ ! -e $S/merged-$id ]; then
+  C=$R/hammer/deployments/$cur
+  if [ -f $D/usr/lib/hammer/etcmerge.wren ] && [ ! $C/rootfs -ef $D ]; then
+    mkdir -p $D/hammer $D/tmp $D/dev
+    mount --bind $R/hammer $D/hammer
+    mount --bind /dev $D/dev
+    mount -t tmpfs tmpfs $D/tmp
+    mount -t proc proc $D/proc
+    if chroot $D /usr/lib/hammer/wren /usr/lib/hammer/etcmerge.wren /hammer/deployments/$cur/rootfs/etc \
+        /hammer/deployments/$cur/etc.pristine /etc; then
+      : > $S/merged-$id
+    else
+      echo "hammer: /etc merge failed, staying on deployment $cur" >&2
+      id=$cur
+    fi
+    umount $D/proc $D/tmp $D/dev $D/hammer
+    D=$R/hammer/deployments/$id/rootfs
+  fi
+fi
+# /var is shared between deployments: add what the packages of this deployment
+# created there, never overwriting existing files (once per deployment)
+if [ -d $D/var ] && [ ! -e $S/var-seeded-$id ]; then
+  cp -an $D/var/. $R/var/ 2>/dev/null || true
+  : > $S/var-seeded-$id
+fi
+mount --bind $R /hammer-phys
+mount --bind $D /hammer-root
+for d in hammer var home root boot srv media mnt; do
+  [ -d /hammer-phys/$d ] || continue
+  mkdir -p /hammer-root/$d
+  mount --bind /hammer-phys/$d /hammer-root/$d
+done
+# the package database belongs to the deployment, not to the shared /var
+if [ -d $D/var/lib/dpkg ]; then
+  mkdir -p /hammer-root/var/lib/dpkg
+  mount --bind $D/var/lib/dpkg /hammer-root/var/lib/dpkg
+  mount -o remount,ro,bind /hammer-root/var/lib/dpkg
+fi
+for d in usr opt; do
+  [ -d /hammer-root/$d ] || continue
+  mount --bind /hammer-root/$d /hammer-root/$d
+  mount -o remount,ro,bind /hammer-root/$d
+done
+mkdir -p /run/hammer
+echo $id > /run/hammer/booted
+mount --move /hammer-root $R
+umount -l /hammer-phys
+exit 0
