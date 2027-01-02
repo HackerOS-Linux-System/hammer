@@ -37,19 +37,19 @@ use "bit -> colors"
 ;; rozstrzygane przez kompilator H# w czasie parsowania).
 
 fn compiled_mode() -> string is
-    if feature_enabled("normal-mode") is return "normal" end
+    if feature_enabled("normal") || feature_enabled("normal-mode") is return "normal" end
     return "atomic"
 end
 
 fn compiled_oci() -> bool is
-    return feature_enabled("oci-mode")
+    return feature_enabled("oci") || feature_enabled("oci-mode")
 end
 
 ;; ── Tryb ─────────────────────────────────────────────────────────────────
 
 ;; `true` -> normal-mode (atomowosc wylaczona), `false` -> atomic (domyslnie).
 ;; Wersja hammera (Rust: `env!("CARGO_PKG_VERSION")`); trzymac zgodnie z Bit.hk.
-pub fn hammer_version() -> string is return "0.5.0" end
+pub fn hammer_version() -> string is return "0.6.0" end
 
 pub fn normal_mode() -> bool is
     let m: string = env::get_or("HAMMER_MODE", compiled_mode())
@@ -76,6 +76,17 @@ end
 ;; `true` gdy funkcje atomowe (immutable FS, magazyn generacji) sa aktywne.
 pub fn atomic_enabled() -> bool is
     return !normal_mode()
+end
+
+pub fn compiled_legacy() -> bool is
+    return feature_enabled("normal") || feature_enabled("normal-mode") || feature_enabled("oci") || feature_enabled("oci-mode")
+end
+
+;; The default build is the immutable edition (engine/). `normal` and `oci`
+;; builds keep the previous hammer behaviour.
+pub fn immutable_edition() -> bool is
+    if env::get_or("HAMMER_MODE", "") != "" || env::get_or("HAMMER_OCI", "") == "1" is return false end
+    return !compiled_legacy()
 end
 
 ;; ── Kolory (lokalne, patrz odejscie 5) ───────────────────────────────────
